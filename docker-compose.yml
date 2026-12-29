@@ -20,10 +20,14 @@ services:
       # cannot drift — change it in .env and both follow.
       - PORT=${PORT:-3000}
       - DATA_DIR=/data
-      # The API is reachable only through the web container here, and that container overwrites
-      # X-Forwarded-For / X-Real-IP with the real peer — so the sign-in throttle may count
-      # requests by those headers instead of lumping everyone in as "the web container".
+      # The API is reachable only through the web container here (it is not on the shared
+      # `proxy` network and publishes no port), and that container overwrites X-Forwarded-For /
+      # X-Real-IP / CF-Connecting-IP — so the sign-in throttle may count requests by them.
       - TRUST_PROXY=${TRUST_PROXY:-1}
+      # Small server (<= 1 GB RAM): cap the V8 heap well inside the container limit below.
+      - NODE_OPTIONS=--max-old-space-size=${API_HEAP_MB:-160}
+    mem_limit: ${API_MEM_LIMIT:-256m}
+    cpus: ${API_CPUS:-1.0}
     volumes:
       - ./data:/data         # users, passkeys, per-user state, session secret — BACK THIS UP
                              # (and uploads/: the photos and videos of custom exercises)
@@ -32,8 +36,10 @@ services:
       # needs backing up — if you lose it, sign the provider in again.
       - ./coach-auth:/coach-auth
 
-  # Builds the React frontend (multi-stage) and serves it, proxying /api → api
-  # and the exercise animations, which are part of the image. Single origin for passkeys.
+  # Serves the built frontend and the exercise media, and proxies /api → api: the one container
+  # the Caddy of md-space-org/proxy-config reaches (reverse_proxy opengym-web:80). nginx with a
+  # static tree costs a few MB; it keeps the CSP, cache headers and upload limits of
+  # web/nginx.conf.template without any file mounted into the Caddy container.
   web:
     image: ghcr.io/duartesantos8/opengym-web:latest
     build:
@@ -43,30 +49,32 @@ services:
     depends_on:
       api:
         condition: service_started
-    ports:
-      - "${WEB_PORT:-8080}:${NGINX_PORT:-80}"
+    # No published port: Caddy reaches it over the `proxy` network.
+    networks:
+      default:
+      proxy:
+        # A name of its own on the shared network: a bare `web` there could also be some other
+        # stack's service, and Docker's DNS would then answer with either one.
+        aliases: [opengym-web]
+    mem_limit: ${WEB_MEM_LIMIT:-64m}
     # nginx renders its config at start-up from these (web/nginx.conf.template),
-    # so the API service does not have to be called `api`. Defaults are the old
-    # hardcoded values, so an existing .env and an existing stack are unaffected.
+    # so the API service does not have to be called `api`.
     environment:
       - NGINX_PORT=${NGINX_PORT:-80}
       - BACKEND=${BACKEND:-api}
       - PORT=${PORT:-3000}
       # Docker's embedded DNS. Only ever needs changing on a runtime that is not Docker.
       - RESOLVER=${RESOLVER:-127.0.0.11}
-      # Empty drops the CF-Connecting-IP header, so a direct client cannot forge the address
-      # the activity log records. Cloudflare users set CF_CONNECTING_IP='$http_cf_connecting_ip'
-      # in .env, single quotes included, or Compose expands it to an empty string.
+      # Empty drops the CF-Connecting-IP header, so a client cannot forge the address the API
+      # counts sign-in attempts by. Caddy passes that header through untouched.
       - CF_CONNECTING_IP=${CF_CONNECTING_IP:-}
-      # Behind a reverse proxy on the same host, nginx sees every visitor as that proxy, and the
-      # API's per-address rate limits then lump them all together. List the proxy's address here
-      # (the Docker network's gateway, e.g. 172.20.0.1) and nginx takes the visitor from the
-      # X-Forwarded-For it adds. Only with WEB_PORT=127.0.0.1:8080, so nothing else reaches nginx
-      # from the gateway. Empty keeps the connecting address (docs/SELF_HOSTING.md).
+      # Every request arrives from the Caddy container, so without this the API's per-address
+      # rate limits put all visitors in one bucket. Set it to the `proxy` network's subnet
+      #   docker network inspect proxy -f '{{range .IPAM.Config}}{{.Subnet}}{{end}}'
+      # and nginx takes the visitor from the last X-Forwarded-For entry, the one Caddy wrote.
       - REAL_IP_FROM=${REAL_IP_FROM:-}
       # Subpath deployments behind a proxy that passes its prefix through ("/gym", no trailing
-      # slash). Empty serves the app at the site root, which is what it has always done; a proxy
-      # that strips the prefix needs nothing set (docs/SELF_HOSTING.md §5).
+      # slash). Empty serves the app at the site root.
       - BASE_PATH=${BASE_PATH:-}
       # The largest photo or video upload nginx passes to the API. Keep it above
       # MEDIA_VIDEO_MAX_MB (100 by default), which the api service reads from .env.
@@ -98,3 +106,9 @@ services:
       - ORIGIN=${ORIGIN:-}
       # The prefix under a subpath deployment, for the sign-in pointer its 401 carries.
       - BASE_PATH=${BASE_PATH:-}
+
+networks:
+  # The shared network of the Caddy container (md-space-org/proxy-config), created by its
+  # bootstrap. Only the services Caddy publishes join it.
+  proxy:
+    external: true
